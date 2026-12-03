@@ -24,10 +24,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -96,6 +99,8 @@ fun GameScreen() {
     var phase by remember { mutableStateOf(Phase.SPIN) }
     var current by remember { mutableStateOf<Sector?>(null) }
     var message by remember { mutableStateOf("Çarhy aýla!") }
+    var showDialog by remember { mutableStateOf(false) }
+    var typed by remember { mutableStateOf("") }
 
     fun spin() {
         if (phase != Phase.SPIN) return
@@ -144,6 +149,28 @@ fun GameScreen() {
             } else {
                 phase = Phase.SPIN
                 message = "\"$ch\" ýok. Ýene aýla"
+            }
+        }
+    }
+
+    fun guessWord(input: String) {
+        if (phase != Phase.SPIN && phase != Phase.GUESS) return
+        val answer = input.trim().uppercase()
+        if (answer.isEmpty()) return
+        if (answer == word.text) {
+            val base = current?.value?.takeIf { it > 0 } ?: 100
+            val left = word.text.count { it !in guessed }
+            score += base * left
+            guessed = guessed + word.text.toSet()
+            phase = Phase.WON
+            message = "Ajaýyp! Sözi doly tapdyň!"
+        } else {
+            lives--
+            if (lives <= 0) {
+                phase = Phase.LOST
+                message = "Utuldyň! Söz: ${word.text}"
+            } else {
+                message = "Ýalňyş söz. Ýürek azaldy"
             }
         }
     }
@@ -239,20 +266,34 @@ fun GameScreen() {
         Spacer(Modifier.height(8.dp))
 
         val ended = phase == Phase.WON || phase == Phase.LOST
-        Button(
-            onClick = { if (ended) newGame() else spin() },
-            enabled = ended || phase == Phase.SPIN,
-            modifier = Modifier.fillMaxWidth().height(50.dp),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFFFFB300),
-                disabledContainerColor = Color(0xFF455A64)
-            )
-        ) {
-            Text(
-                if (ended) "TÄZE OÝUN" else "ÇARHY AÝLA",
-                color = Color.Black, fontSize = 16.sp, fontWeight = FontWeight.Bold
-            )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { if (ended) newGame() else spin() },
+                enabled = ended || phase == Phase.SPIN,
+                modifier = Modifier.weight(1f).height(50.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFFFB300),
+                    disabledContainerColor = Color(0xFF455A64)
+                )
+            ) {
+                Text(
+                    if (ended) "TÄZE OÝUN" else "ÇARHY AÝLA",
+                    color = Color.Black, fontSize = 15.sp, fontWeight = FontWeight.Bold
+                )
+            }
+            Button(
+                onClick = { showDialog = true },
+                enabled = phase == Phase.SPIN || phase == Phase.GUESS,
+                modifier = Modifier.weight(1f).height(50.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF43A047),
+                    disabledContainerColor = Color(0xFF455A64)
+                )
+            ) {
+                Text("SÖZI TAP", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            }
         }
         Spacer(Modifier.height(10.dp))
 
@@ -284,5 +325,32 @@ fun GameScreen() {
             }
             Spacer(Modifier.height(4.dp))
         }
+    }
+
+    if (showDialog) {
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            title = { Text("Sözi ýaz") },
+            text = {
+                OutlinedTextField(
+                    value = typed,
+                    onValueChange = { typed = it },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDialog = false
+                    guessWord(typed)
+                    typed = ""
+                }) { Text("Tassykla") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showDialog = false
+                    typed = ""
+                }) { Text("Goý bolsun") }
+            }
+        )
     }
 }
