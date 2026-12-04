@@ -74,11 +74,13 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 const val PORT = 5050
 const val DISCOVERY_PORT = 5051
+const val MAX_PLAYERS = 4
 
 class MainActivity : ComponentActivity() {
     private val game = Game { gatewayIp() }
@@ -159,17 +161,19 @@ fun localIps(): List<String> {
     }
 }
 
-// ---------------- Tor (Wi-Fi socket) ----------------
+// ---------------- Tor (Wi-Fi socket, host = merkez) ----------------
+
+class Conn(val id: Int, val socket: Socket, val out: DataOutputStream)
 
 class Net(private val onEvent: (String) -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     private val sender = Executors.newSingleThreadExecutor()
+    private val conns = CopyOnWriteArrayList<Conn>()
 
-    @Volatile private var socket: Socket? = null
     @Volatile private var server: ServerSocket? = null
-    @Volatile private var out: DataOutputStream? = null
     @Volatile private var udp: DatagramSocket? = null
     @Volatile private var announcing = false
+    @Volatile private var accepting = false
     @Volatile private var closed = false
 
     private fun post(m: String) {
@@ -177,7 +181,13 @@ class Net(private val onEvent: (String) -> Unit) {
         main.post { if (!closed) onEvent(m) }
     }
 
+    fun ids(): List<Int> = conns.map { it.id }.sorted()
+    fun count(): Int = conns.size
+
+    // ----- HOST -----
+
     fun host(port: Int) {
+        accepting = true
         thread {
             try {
                 val ss = ServerSocket()
@@ -186,25 +196,56 @@ class Net(private val onEvent: (String) -> Unit) {
                 server = ss
                 post("#WAIT")
                 announce(port)
-                val s = ss.accept()
-                announcing = false
-                ss.close()
-                serve(s)
+                while (accepting && !closed) {
+                    val s = ss.accept()
+                    admit(s)
+                }
             } catch (e: Exception) {
-                post("#FAIL|" + (e.message ?: "nämälim ýalňyşlyk"))
+                if (accepting && !closed) post("#FAIL|" + (e.message ?: "nämälim ýalňyşlyk"))
             }
         }
     }
 
-    fun join(ip: String, port: Int) {
-        thread {
-            try {
-                val s = Socket()
-                s.connect(InetSocketAddress(ip, port), 8000)
-                serve(s)
-            } catch (e: Exception) {
-                post("#FAIL|" + (e.message ?: "nämälim ýalňyşlyk"))
+    private fun admit(s: Socket) {
+        val used = conns.map { it.id }
+        val id = (1 until MAX_PLAYERS).firstOrNull { it !in used }
+        try {
+            s.tcpNoDelay = true
+            val o = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
+            if (id == null) {
+                o.writeUTF("FULL|0")
+                o.flush()
+                s.close()
+                return
             }
+            val c = Conn(id, s, o)
+            conns.add(c)
+            post("#JOIN|$id")
+            thread { readLoop(c) }
+        } catch (e: Exception) {
+            try { s.close() } catch (e2: Exception) { }
+        }
+    }
+
+    private fun readLoop(c: Conn) {
+        try {
+            val inp = DataInputStream(BufferedInputStream(c.socket.getInputStream()))
+            while (true) {
+                post("@${c.id}|" + inp.readUTF())
+            }
+        } catch (e: Exception) {
+            conns.remove(c)
+            try { c.socket.close() } catch (e2: Exception) { }
+            post("#LEFT|${c.id}")
+        }
+    }
+
+    // oýun başlanda täze goşulmagy ýapýar
+    fun lock() {
+        accepting = false
+        announcing = false
+        thread {
+            try { server?.close() } catch (e: Exception) { }
         }
     }
 
@@ -240,6 +281,20 @@ class Net(private val onEvent: (String) -> Unit) {
             } catch (e: Exception) {
             } finally {
                 try { ds?.close() } catch (e: Exception) { }
+            }
+        }
+    }
+
+    // ----- KLIENT -----
+
+    fun join(ip: String, port: Int) {
+        thread {
+            try {
+                val s = Socket()
+                s.connect(InetSocketAddress(ip, port), 8000)
+                serve(s)
+            } catch (e: Exception) {
+                post("#FAIL|" + (e.message ?: "nämälim ýalňyşlyk"))
             }
         }
     }
@@ -292,12 +347,12 @@ class Net(private val onEvent: (String) -> Unit) {
     }
 
     private fun serve(s: Socket) {
-        socket = s
         s.tcpNoDelay = true
-        out = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
-        val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
+        val c = Conn(0, s, DataOutputStream(BufferedOutputStream(s.getOutputStream())))
+        conns.add(c)
         post("#CONNECTED")
         try {
+            val inp = DataInputStream(BufferedInputStream(s.getInputStream()))
             while (true) {
                 post(inp.readUTF())
             }
@@ -306,12 +361,14 @@ class Net(private val onEvent: (String) -> Unit) {
         }
     }
 
-    fun send(m: String) {
+    // ----- Ibermek -----
+
+    private fun write(c: Conn, m: String) {
         try {
             sender.execute {
                 try {
-                    out?.writeUTF(m)
-                    out?.flush()
+                    c.out.writeUTF(m)
+                    c.out.flush()
                 } catch (e: Exception) {
                 }
             }
@@ -319,13 +376,28 @@ class Net(private val onEvent: (String) -> Unit) {
         }
     }
 
+    fun send(m: String) {
+        for (c in conns) write(c, m)
+    }
+
+    fun sendTo(id: Int, m: String) {
+        conns.firstOrNull { it.id == id }?.let { write(it, m) }
+    }
+
+    fun relay(m: String, exceptId: Int) {
+        for (c in conns) if (c.id != exceptId) write(c, m)
+    }
+
     fun close() {
         closed = true
         announcing = false
+        accepting = false
         thread {
             try { udp?.close() } catch (e: Exception) { }
-            try { socket?.close() } catch (e: Exception) { }
             try { server?.close() } catch (e: Exception) { }
+            for (c in conns) {
+                try { c.socket.close() } catch (e: Exception) { }
+            }
         }
         sender.shutdown()
     }
@@ -337,15 +409,19 @@ class Game(private val gateway: () -> String?) {
     var screen by mutableStateOf(Screen.MENU)
     var multi by mutableStateOf(false)
     var me by mutableIntStateOf(0)
+    var n by mutableIntStateOf(1)               // oýunçy sany
     var hosting by mutableStateOf(false)
-    var peerGone by mutableStateOf(false)
+    var inRoom by mutableStateOf(false)         // garaşmak otagy
+    var lobbyCount by mutableIntStateOf(1)
+    var hostGone by mutableStateOf(false)
     var netStatus by mutableStateOf("")
     var hostIps by mutableStateOf(listOf<String>())
 
     var word by mutableStateOf(WORDS[0])
     var guessed by mutableStateOf(setOf<Char>())
-    val scores = mutableStateListOf(0, 0)
-    val lives = mutableStateListOf(5, 5)
+    val scores = mutableStateListOf(0, 0, 0, 0)
+    val lives = mutableStateListOf(5, 5, 5, 5)
+    val gone = mutableStateListOf(false, false, false, false)
     var turn by mutableIntStateOf(0)
     var phase by mutableStateOf(Phase.SPIN)
     var current by mutableStateOf<Sector?>(null)
@@ -354,30 +430,43 @@ class Game(private val gateway: () -> String?) {
     var spinId by mutableIntStateOf(0)
 
     private var net: Net? = null
+    private val idToIdx = mutableMapOf<Int, Int>()
 
     val myTurn: Boolean get() = !multi || turn == me
 
-    fun who(p: Int): String = if (p == me) "Sen" else "Dost"
+    fun label(p: Int): String = if (p == me) "Sen" else "${p + 1}-nji oýunçy"
+
+    fun alive(p: Int): Boolean = !gone[p] && lives[p] > 0
+
+    private fun aliveCount(): Int = (0 until n).count { alive(it) }
 
     private fun turnMsg(): String =
-        if (!multi) "Çarhy aýla" else if (turn == me) "Seniň gezegiň, çarhy aýla" else "Dostuň gezegi"
+        if (!multi) "Çarhy aýla" else if (turn == me) "Seniň gezegiň, çarhy aýla" else "${turn + 1}-nji oýunçynyň gezegi"
 
     private fun nextTurn() {
-        if (multi) turn = 1 - turn
+        if (!multi) return
+        var t = turn
+        for (i in 0 until n) {
+            t = (t + 1) % n
+            if (alive(t)) {
+                turn = t
+                return
+            }
+        }
     }
 
     fun startRound(idx: Int) {
         word = WORDS[idx % WORDS.size]
         guessed = emptySet()
-        scores[0] = 0
-        scores[1] = 0
-        lives[0] = 5
-        lives[1] = 5
-        turn = 0
+        for (k in 0 until MAX_PLAYERS) {
+            scores[k] = 0
+            lives[k] = 5
+        }
         current = null
         spinId = 0
-        peerGone = false
+        hostGone = false
         phase = Phase.SPIN
+        turn = (0 until n).firstOrNull { !gone[it] } ?: 0
         message = if (!multi) "Çarhy aýla!" else turnMsg()
     }
 
@@ -395,7 +484,10 @@ class Game(private val gateway: () -> String?) {
         closeNet()
         multi = false
         me = 0
+        n = 1
         hosting = false
+        inRoom = false
+        for (k in 0 until MAX_PLAYERS) gone[k] = false
         screen = Screen.GAME
         startRound(randomIndex())
     }
@@ -407,12 +499,14 @@ class Game(private val gateway: () -> String?) {
         startRound(idx)
     }
 
-    // ----- Lobby / tor -----
+    // ----- Lobby / garaşmak otagy -----
 
     fun openLobby() {
         closeNet()
         multi = false
         hosting = false
+        inRoom = false
+        lobbyCount = 1
         netStatus = ""
         hostIps = emptyList()
         screen = Screen.LOBBY
@@ -423,9 +517,15 @@ class Game(private val gateway: () -> String?) {
         multi = true
         me = 0
         hosting = true
+        inRoom = true
+        lobbyCount = 1
         hostIps = localIps()
-        netStatus = "Dost garaşylýar..."
+        netStatus = "Dostlar garaşylýar..."
         net = Net { onNet(it) }.also { it.host(PORT) }
+    }
+
+    fun refreshIps() {
+        hostIps = localIps()
     }
 
     fun autoJoin() {
@@ -433,12 +533,9 @@ class Game(private val gateway: () -> String?) {
         multi = true
         me = 1
         hosting = false
+        inRoom = false
         netStatus = "Host gözlenýär (20 sekunda çenli)..."
         net = Net { onNet(it) }.also { it.autoJoin(PORT, gateway()) }
-    }
-
-    fun refreshIps() {
-        hostIps = localIps()
     }
 
     fun joinGame(ip: String) {
@@ -450,74 +547,176 @@ class Game(private val gateway: () -> String?) {
         multi = true
         me = 1
         hosting = false
+        inRoom = false
         netStatus = "Birigilýär..."
         net = Net { onNet(it) }.also { it.join(ip.trim(), PORT) }
+    }
+
+    // Host oýuny başladýar
+    fun startGame() {
+        val nt = net ?: return
+        if (!hosting) return
+        val ids = nt.ids()
+        if (ids.isEmpty()) return
+        nt.lock()
+        idToIdx.clear()
+        n = 1 + ids.size
+        me = 0
+        for (k in 0 until MAX_PLAYERS) gone[k] = false
+        val w = randomIndex()
+        ids.forEachIndexed { pos, id ->
+            idToIdx[id] = pos + 1
+            nt.sendTo(id, "START|$w|$n|${pos + 1}")
+        }
+        screen = Screen.GAME
+        startRound(w)
     }
 
     fun closeNet() {
         net?.close()
         net = null
+        idToIdx.clear()
     }
 
     fun backToMenu() {
         closeNet()
         multi = false
         me = 0
+        n = 1
         hosting = false
-        peerGone = false
+        inRoom = false
+        hostGone = false
+        lobbyCount = 1
         screen = Screen.MENU
     }
 
+    // ----- Tordan gelen habarlar -----
+
     private fun onNet(m: String) {
-        if (m.startsWith("#")) {
-            when {
-                m == "#WAIT" -> netStatus = "Dost garaşylýar..."
-                m == "#CONNECTED" -> {
-                    if (me == 0) {
-                        val i = randomIndex()
-                        net?.send("START|$i")
-                        screen = Screen.GAME
-                        startRound(i)
-                    } else {
-                        netStatus = "Birikdi! Oýun başlaýar..."
-                    }
-                }
-                m == "#LOST" -> {
-                    if (screen == Screen.GAME) {
-                        peerGone = true
-                        phase = Phase.END
-                        message = "Dost aýryldy"
-                    } else {
-                        netStatus = "Birikme kesildi"
-                    }
-                }
-                m.startsWith("#FAIL") -> netStatus = "Birigip bolmady: " + m.substringAfter('|')
-            }
-            return
+        when {
+            m.startsWith("@") -> onHostReceive(m)
+            m.startsWith("#") -> onEvent(m)
+            else -> onClientReceive(m)
         }
+    }
+
+    private fun onEvent(m: String) {
+        when {
+            m == "#WAIT" -> netStatus = "Dostlar garaşylýar..."
+            m.startsWith("#JOIN|") -> {
+                lobbyCount = 1 + (net?.count() ?: 0)
+                net?.send("LOBBY|$lobbyCount")
+            }
+            m.startsWith("#LEFT|") -> {
+                val id = m.substringAfter('|').toIntOrNull() ?: return
+                if (screen == Screen.GAME) {
+                    val idx = idToIdx[id] ?: return
+                    markGone(idx)
+                    net?.send("GONE|$idx")
+                } else {
+                    lobbyCount = 1 + (net?.count() ?: 0)
+                    net?.send("LOBBY|$lobbyCount")
+                }
+            }
+            m == "#CONNECTED" -> {
+                inRoom = true
+                lobbyCount = 2
+                netStatus = "Birikdi! Host oýuny başlatmagyna garaş..."
+            }
+            m == "#LOST" -> {
+                if (screen == Screen.GAME) {
+                    hostGone = true
+                    phase = Phase.END
+                    message = "Host aýryldy"
+                } else {
+                    inRoom = false
+                    if (!netStatus.startsWith("Otag doly")) netStatus = "Birikme kesildi"
+                }
+            }
+            m.startsWith("#FAIL") -> netStatus = "Birigip bolmady: " + m.substringAfter('|')
+        }
+    }
+
+    // klient: host-dan gelen
+    private fun onClientReceive(m: String) {
         val sep = m.indexOf('|')
         if (sep < 0) return
         val cmd = m.substring(0, sep)
         val arg = m.substring(sep + 1)
         when (cmd) {
-            "START", "NEW" -> {
-                val idx = arg.toIntOrNull() ?: return
+            "LOBBY" -> lobbyCount = arg.toIntOrNull() ?: lobbyCount
+            "FULL" -> {
+                inRoom = false
+                netStatus = "Otag doly (4/4)"
+            }
+            "START" -> {
+                val p = arg.split("|")
+                if (p.size < 3) return
+                val w = p[0].toIntOrNull() ?: return
+                val nn = p[1].toIntOrNull() ?: return
+                val idx = p[2].toIntOrNull() ?: return
+                n = nn.coerceIn(2, MAX_PLAYERS)
+                me = idx
+                for (k in 0 until MAX_PLAYERS) gone[k] = false
                 screen = Screen.GAME
-                startRound(idx)
+                startRound(w)
             }
+            "NEW" -> {
+                val w = arg.toIntOrNull() ?: return
+                startRound(w)
+            }
+            "GONE" -> {
+                val g = arg.toIntOrNull() ?: return
+                markGone(g)
+            }
+            "SPIN", "PICK", "WORD" -> {
+                if (phase == Phase.SPINNING) spinDone(spinId)
+                if (turn != me) applyAction(cmd, arg)
+            }
+        }
+    }
+
+    // host: klientden gelen (@id|CMD|arg)
+    private fun onHostReceive(m: String) {
+        val first = m.indexOf('|')
+        if (first < 0) return
+        val id = m.substring(1, first).toIntOrNull() ?: return
+        val rest = m.substring(first + 1)
+        val sep = rest.indexOf('|')
+        if (sep < 0) return
+        val cmd = rest.substring(0, sep)
+        val arg = rest.substring(sep + 1)
+        if (cmd != "SPIN" && cmd != "PICK" && cmd != "WORD") return
+        val idx = idToIdx[id] ?: return
+        if (phase == Phase.SPINNING) spinDone(spinId)
+        if (idx != turn) return
+        net?.relay(rest, id)
+        applyAction(cmd, arg)
+    }
+
+    private fun applyAction(cmd: String, arg: String) {
+        when (cmd) {
             "SPIN" -> {
-                if (phase == Phase.SPINNING) spinDone(spinId)
                 val k = arg.toIntOrNull() ?: return
-                if (turn != me) doSpin(k)
+                doSpin(k.coerceIn(0, SECTORS.size - 1))
             }
-            "PICK" -> {
-                if (phase == Phase.SPINNING) spinDone(spinId)
-                if (turn != me && arg.isNotEmpty()) doPick(arg[0])
-            }
-            "WORD" -> {
-                if (phase == Phase.SPINNING) spinDone(spinId)
-                if (turn != me) doWord(arg)
-            }
+            "PICK" -> if (arg.isNotEmpty()) doPick(arg[0])
+            "WORD" -> doWord(arg)
+        }
+    }
+
+    fun markGone(idx: Int) {
+        if (idx !in 0 until n || gone[idx]) return
+        gone[idx] = true
+        if (phase == Phase.END) return
+        if (aliveCount() <= 1) {
+            endLast()
+            return
+        }
+        if (turn == idx && phase != Phase.SPINNING) {
+            phase = Phase.SPIN
+            nextTurn()
+            message = "${label(idx)} çykdy. " + turnMsg()
         }
     }
 
@@ -548,12 +747,16 @@ class Game(private val gateway: () -> String?) {
             nextTurn()
             phase = Phase.SPIN
             val head = if (!multi) "BANKROT! Utuklaryň 0 boldy"
-            else if (p == me) "BANKROT! Utugyň 0 boldy" else "Dost BANKROT düşdi"
+            else if (p == me) "BANKROT! Utugyň 0 boldy" else "${label(p)} BANKROT düşdi"
             message = head + ". " + turnMsg()
+        } else if (multi && gone[turn]) {
+            phase = Phase.SPIN
+            nextTurn()
+            message = turnMsg()
         } else {
             phase = Phase.GUESS
             message = if (!multi || turn == me) "${sec.value} utuk! Harp saýla"
-            else "Dost harp saýlaýar (${sec.value} utuk)"
+            else "${label(turn)} harp saýlaýar (${sec.value} utuk)"
         }
     }
 
@@ -574,7 +777,7 @@ class Game(private val gateway: () -> String?) {
             } else {
                 phase = Phase.SPIN
                 val head = if (!multi) "Dogry! $cnt sany \"$ch\""
-                else "${who(turn)}: \"$ch\" dogry, $cnt sany"
+                else "${label(turn)}: \"$ch\" dogry, $cnt sany"
                 message = head + ". " + turnMsg()
             }
         } else {
@@ -606,29 +809,45 @@ class Game(private val gateway: () -> String?) {
     private fun wrong(reason: String) {
         val p = turn
         lives[p] = lives[p] - 1
-        if (lives[p] <= 0) {
-            phase = Phase.END
-            message = if (!multi) "Utuldyň! Söz: ${word.text}"
-            else if (p == me) "Ýüreklerň gutardy, Dost ýeňdi! Söz: ${word.text}"
-            else "Dostuň ýürekleri gutardy, sen ýeňdiň! Söz: ${word.text}"
+        if (!multi) {
+            if (lives[p] <= 0) {
+                phase = Phase.END
+                message = "Utuldyň! Söz: ${word.text}"
+            } else {
+                phase = Phase.SPIN
+                message = "$reason. Çarhy aýla"
+            }
+            return
+        }
+        if (aliveCount() <= 1) {
+            endLast()
             return
         }
         phase = Phase.SPIN
         nextTurn()
-        message = reason + ". " + turnMsg()
+        val out = if (lives[p] <= 0) " ${label(p)} ýüreksiz galdy, çykdy." else ""
+        message = "$reason.$out " + turnMsg()
+    }
+
+    private fun endLast() {
+        phase = Phase.END
+        val w = (0 until n).firstOrNull { alive(it) }
+        message = if (w == null) "Oýun gutardy. Söz: ${word.text}"
+        else if (w == me) "Sen ýeňdiň! Beýlekiler çykdy. Söz: ${word.text}"
+        else "${label(w)} ýeňdi. Söz: ${word.text}"
     }
 
     private fun finish() {
         phase = Phase.END
-        message = if (!multi) {
-            "Ajaýyp! Sözi tapdyň!"
-        } else {
-            val a = scores[me]
-            val b = scores[1 - me]
-            if (a > b) "Söz tapyldy! Sen ýeňdiň: $a - $b"
-            else if (a < b) "Söz tapyldy! Dost ýeňdi: $b - $a"
-            else "Deňme-deň: $a - $b"
+        if (!multi) {
+            message = "Ajaýyp! Sözi tapdyň!"
+            return
         }
+        val best = (0 until n).maxOf { scores[it] }
+        val ws = (0 until n).filter { scores[it] == best }
+        message = if (ws.size > 1) "Söz tapyldy! Deňme-deň: $best"
+        else if (ws[0] == me) "Söz tapyldy! Sen ýeňdiň: $best"
+        else "Söz tapyldy! ${label(ws[0])} ýeňdi: $best"
     }
 }
 
@@ -639,7 +858,7 @@ fun App(game: Game) {
     BackHandler(enabled = game.screen != Screen.MENU) { game.backToMenu() }
     when (game.screen) {
         Screen.MENU -> MenuScreen(game)
-        Screen.LOBBY -> LobbyScreen(game)
+        Screen.LOBBY -> if (game.inRoom) RoomScreen(game) else LobbyScreen(game)
         Screen.GAME -> GameScreen(game)
     }
 }
@@ -685,7 +904,7 @@ fun MenuScreen(game: Game) {
         Spacer(Modifier.height(32.dp))
         BigButton("TEK OÝUN", Modifier.fillMaxWidth()) { game.startSingle() }
         Spacer(Modifier.height(12.dp))
-        BigButton("DOST BILEN (WI-FI)", Modifier.fillMaxWidth(), color = Color(0xFF43A047), textColor = Color.White) {
+        BigButton("DOSTLAR BILEN (WI-FI, 4 çenli)", Modifier.fillMaxWidth(), color = Color(0xFF43A047), textColor = Color.White) {
             game.openLobby()
         }
     }
@@ -703,25 +922,14 @@ fun LobbyScreen(game: Game) {
         Spacer(Modifier.height(10.dp))
         Text(
             "1) Biriniň telefonynda Hotspot açylýar.\n" +
-                "2) Beýleki telefon şol hotspot-a birigýär.\n" +
+                "2) Beýleki telefonlar şol hotspot-a birigýär.\n" +
                 "3) Hotspot açan \"OÝUN DÖRET\" basýar.\n" +
-                "4) Beýlekisi \"AWTO GOŞUL\" basýar, host özi tapylýar.",
+                "4) Beýlekiler \"AWTO GOŞUL\" basýar. 4 oýunçy çenli goşulyp bilýär.",
             color = GRAY, fontSize = 14.sp
         )
         Spacer(Modifier.height(16.dp))
 
         BigButton("OÝUN DÖRET", Modifier.fillMaxWidth()) { game.hostGame() }
-        if (game.hosting) {
-            Spacer(Modifier.height(8.dp))
-            Text("Dost \"AWTO GOŞUL\" bassyn.", color = Color.White, fontSize = 15.sp)
-            if (game.hostIps.isNotEmpty()) {
-                Text("(Awto işlemese IP: " + game.hostIps.joinToString("   ") + ")", color = GOLD, fontSize = 14.sp)
-            }
-            Spacer(Modifier.height(6.dp))
-            BigButton("IP-ni täzele", Modifier.fillMaxWidth(), color = Color(0xFF455A64), textColor = Color.White) {
-                game.refreshIps()
-            }
-        }
 
         Spacer(Modifier.height(20.dp))
         BigButton("AWTO GOŞUL", Modifier.fillMaxWidth(), color = Color(0xFF43A047), textColor = Color.White) {
@@ -729,12 +937,12 @@ fun LobbyScreen(game: Game) {
         }
 
         Spacer(Modifier.height(20.dp))
-        Text("Awto tapmasa, IP-ni el bilen ýaz:", color = GRAY, fontSize = 13.sp)
+        Text("Awto tapmasa, host-yň IP-sini el bilen ýaz:", color = GRAY, fontSize = 13.sp)
         Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = ip,
             onValueChange = { v -> ip = v.filter { c -> c.isDigit() || c == '.' } },
-            label = { Text("Dostuň IP-si", color = GRAY) },
+            label = { Text("Host-yň IP-si", color = GRAY) },
             singleLine = true,
             textStyle = TextStyle(color = Color.White, fontSize = 18.sp),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -755,16 +963,92 @@ fun LobbyScreen(game: Game) {
 }
 
 @Composable
-fun PlayerChip(name: String, score: Int, lives: Int, active: Boolean, modifier: Modifier) {
+fun RoomScreen(game: Game) {
+    Column(
+        modifier = Modifier.fillMaxSize().background(BG).safeDrawingPadding()
+            .verticalScroll(rememberScrollState()).padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("Garaşmak otagy", color = GOLD, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text("Oýunçylar: ${game.lobbyCount}/$MAX_PLAYERS", color = Color.White, fontSize = 16.sp)
+        Spacer(Modifier.height(12.dp))
+
+        for (k in 1..MAX_PLAYERS) {
+            val filled = k <= game.lobbyCount
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 3.dp)
+                    .background(
+                        if (filled) Color(0xFF2E3B73) else Color(0xFF1B1B38),
+                        RoundedCornerShape(10.dp)
+                    )
+                    .padding(12.dp)
+            ) {
+                Text(
+                    if (filled) "● $k-nji oýunçy" + (if (k == 1) " (host)" else "")
+                    else "○ garaşylýar...",
+                    color = if (filled) Color.White else Color(0xFF78909C),
+                    fontSize = 16.sp,
+                    fontWeight = if (filled) FontWeight.Bold else FontWeight.Normal
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        if (game.hosting) {
+            Text("Dostlar \"AWTO GOŞUL\" bassyn.", color = Color.White, fontSize = 15.sp)
+            if (game.hostIps.isNotEmpty()) {
+                Text(
+                    "(Awto işlemese IP: " + game.hostIps.joinToString("   ") + ")",
+                    color = GOLD, fontSize = 14.sp
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            BigButton("IP-ni täzele", Modifier.fillMaxWidth(), color = Color(0xFF455A64), textColor = Color.White) {
+                game.refreshIps()
+            }
+            Spacer(Modifier.height(10.dp))
+            BigButton(
+                "OÝUNY BAŞLA",
+                Modifier.fillMaxWidth(),
+                color = Color(0xFF43A047),
+                textColor = Color.White,
+                enabled = game.lobbyCount >= 2
+            ) { game.startGame() }
+            if (game.lobbyCount < 2) {
+                Spacer(Modifier.height(4.dp))
+                Text("Başlamak üçin iň az 2 oýunçy gerek.", color = GRAY, fontSize = 13.sp)
+            }
+        } else {
+            Text("Host oýuny başlatmagyna garaş...", color = Color.White, fontSize = 15.sp)
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Text(game.netStatus, color = GRAY, fontSize = 14.sp)
+        Spacer(Modifier.height(16.dp))
+        BigButton("ÇYK", Modifier.fillMaxWidth(), color = Color(0xFF455A64), textColor = Color.White) {
+            game.backToMenu()
+        }
+    }
+}
+
+@Composable
+fun PlayerChip(name: String, score: Int, lives: Int, gone: Boolean, active: Boolean, modifier: Modifier) {
     Column(
         modifier = modifier
             .background(if (active) Color(0xFF2E3B73) else Color(0xFF1B1B38), RoundedCornerShape(10.dp))
-            .padding(8.dp),
+            .padding(6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(name, color = if (active) GOLD else GRAY, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        Text("$score", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text("♥".repeat(lives.coerceAtLeast(0)), color = Color(0xFFEF5350), fontSize = 14.sp)
+        Text(name, color = if (active) GOLD else GRAY, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Text("$score", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(
+            if (gone) "çykdy" else if (lives <= 0) "✖" else "♥".repeat(lives),
+            color = if (gone || lives <= 0) Color(0xFF78909C) else Color(0xFFEF5350),
+            fontSize = 12.sp
+        )
     }
 }
 
@@ -801,7 +1085,7 @@ fun GameScreen(game: Game) {
 
     val phase = game.phase
     val ended = phase == Phase.END
-    val canNew = !game.multi || (game.me == 0 && !game.peerGone)
+    val canNew = !game.multi || (game.me == 0 && (1 until game.n).any { !game.gone[it] })
 
     Column(
         modifier = Modifier
@@ -824,11 +1108,17 @@ fun GameScreen(game: Game) {
             }
         }
         if (game.multi) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val a = game.me
-                val b = 1 - game.me
-                PlayerChip("Sen", game.scores[a], game.lives[a], game.turn == a && !ended, Modifier.weight(1f))
-                PlayerChip("Dost", game.scores[b], game.lives[b], game.turn == b && !ended, Modifier.weight(1f))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (p in 0 until game.n) {
+                    PlayerChip(
+                        name = if (p == game.me) "Sen" else "${p + 1}-nji",
+                        score = game.scores[p],
+                        lives = game.lives[p],
+                        gone = game.gone[p],
+                        active = game.turn == p && !ended,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -903,7 +1193,7 @@ fun GameScreen(game: Game) {
                 enabled = (phase == Phase.SPIN || phase == Phase.GUESS) && game.myTurn
             ) { showDialog = true }
         }
-        if (ended && game.multi && game.me == 1 && !game.peerGone) {
+        if (ended && game.multi && game.me != 0 && !game.hostGone) {
             Spacer(Modifier.height(4.dp))
             Text("Täze oýuny host başladýar...", color = GRAY, fontSize = 13.sp)
         }
