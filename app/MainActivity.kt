@@ -1,6 +1,8 @@
 package com.polecudes.app
 
+import android.content.Context
 import android.graphics.Paint
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -63,23 +65,40 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 const val PORT = 5050
+const val DISCOVERY_PORT = 5051
 
 class MainActivity : ComponentActivity() {
-    private val game = Game()
+    private val game = Game { gatewayIp() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent { MaterialTheme { App(game) } }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun gatewayIp(): String? {
+        return try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val g = wm.dhcpInfo.gateway
+            if (g == 0) null
+            else "${g and 0xff}.${(g shr 8) and 0xff}.${(g shr 16) and 0xff}.${(g shr 24) and 0xff}"
+        } catch (e: Exception) {
+            null
+        }
     }
 
     override fun onDestroy() {
@@ -149,6 +168,8 @@ class Net(private val onEvent: (String) -> Unit) {
     @Volatile private var socket: Socket? = null
     @Volatile private var server: ServerSocket? = null
     @Volatile private var out: DataOutputStream? = null
+    @Volatile private var udp: DatagramSocket? = null
+    @Volatile private var announcing = false
     @Volatile private var closed = false
 
     private fun post(m: String) {
@@ -164,7 +185,9 @@ class Net(private val onEvent: (String) -> Unit) {
                 ss.bind(InetSocketAddress(port))
                 server = ss
                 post("#WAIT")
+                announce(port)
                 val s = ss.accept()
+                announcing = false
                 ss.close()
                 serve(s)
             } catch (e: Exception) {
@@ -179,6 +202,89 @@ class Net(private val onEvent: (String) -> Unit) {
                 val s = Socket()
                 s.connect(InetSocketAddress(ip, port), 8000)
                 serve(s)
+            } catch (e: Exception) {
+                post("#FAIL|" + (e.message ?: "nämälim ýalňyşlyk"))
+            }
+        }
+    }
+
+    // Host özüni Wi-Fi-da ýaýradýar (UDP broadcast)
+    private fun announce(port: Int) {
+        announcing = true
+        thread {
+            var ds: DatagramSocket? = null
+            try {
+                ds = DatagramSocket()
+                ds.broadcast = true
+                val data = "POLECUDES|$port".toByteArray()
+                while (announcing && !closed) {
+                    val targets = mutableSetOf("255.255.255.255")
+                    try {
+                        NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { ni ->
+                            if (ni.isUp && !ni.isLoopback) {
+                                ni.interfaceAddresses.forEach { ia ->
+                                    ia.broadcast?.hostAddress?.let { targets.add(it) }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                    }
+                    for (t in targets) {
+                        try {
+                            ds.send(DatagramPacket(data, data.size, InetAddress.getByName(t), DISCOVERY_PORT))
+                        } catch (e: Exception) {
+                        }
+                    }
+                    Thread.sleep(1000)
+                }
+            } catch (e: Exception) {
+            } finally {
+                try { ds?.close() } catch (e: Exception) { }
+            }
+        }
+    }
+
+    private fun tryConnect(ip: String, port: Int, timeout: Int): Socket? {
+        val s = Socket()
+        return try {
+            s.connect(InetSocketAddress(ip, port), timeout)
+            s
+        } catch (e: Exception) {
+            try { s.close() } catch (e2: Exception) { }
+            null
+        }
+    }
+
+    // Awto birikme: ilki gateway (hotspot), soň UDP broadcast
+    fun autoJoin(port: Int, gateway: String?) {
+        thread {
+            try {
+                var s: Socket? = null
+                if (gateway != null) s = tryConnect(gateway, port, 2000)
+                if (s == null && !closed) {
+                    val ds = DatagramSocket(null)
+                    ds.reuseAddress = true
+                    ds.bind(InetSocketAddress(DISCOVERY_PORT))
+                    ds.soTimeout = 1000
+                    udp = ds
+                    val buf = ByteArray(64)
+                    var found: String? = null
+                    var tries = 0
+                    while (!closed && tries < 20 && found == null) {
+                        try {
+                            val pk = DatagramPacket(buf, buf.size)
+                            ds.receive(pk)
+                            val txt = String(pk.data, 0, pk.length)
+                            if (txt.startsWith("POLECUDES|")) found = pk.address.hostAddress
+                        } catch (e: SocketTimeoutException) {
+                            tries++
+                        }
+                    }
+                    try { ds.close() } catch (e: Exception) { }
+                    if (found != null) s = tryConnect(found, port, 8000)
+                }
+                if (s == null) post("#FAIL|Host tapylmady. Hotspot-a birikdigiňi we host-yň OÝUN DÖRET basandygyny barla")
+                else serve(s)
             } catch (e: Exception) {
                 post("#FAIL|" + (e.message ?: "nämälim ýalňyşlyk"))
             }
@@ -215,7 +321,9 @@ class Net(private val onEvent: (String) -> Unit) {
 
     fun close() {
         closed = true
+        announcing = false
         thread {
+            try { udp?.close() } catch (e: Exception) { }
             try { socket?.close() } catch (e: Exception) { }
             try { server?.close() } catch (e: Exception) { }
         }
@@ -225,7 +333,7 @@ class Net(private val onEvent: (String) -> Unit) {
 
 // ---------------- Oýun mantygy ----------------
 
-class Game {
+class Game(private val gateway: () -> String?) {
     var screen by mutableStateOf(Screen.MENU)
     var multi by mutableStateOf(false)
     var me by mutableIntStateOf(0)
@@ -318,6 +426,15 @@ class Game {
         hostIps = localIps()
         netStatus = "Dost garaşylýar..."
         net = Net { onNet(it) }.also { it.host(PORT) }
+    }
+
+    fun autoJoin() {
+        closeNet()
+        multi = true
+        me = 1
+        hosting = false
+        netStatus = "Host gözlenýär (20 sekunda çenli)..."
+        net = Net { onNet(it) }.also { it.autoJoin(PORT, gateway()) }
     }
 
     fun refreshIps() {
@@ -587,8 +704,8 @@ fun LobbyScreen(game: Game) {
         Text(
             "1) Biriniň telefonynda Hotspot açylýar.\n" +
                 "2) Beýleki telefon şol hotspot-a birigýär.\n" +
-                "3) Hotspot açan \"OÝUN DÖRET\" basýar we IP-ni aýdýar.\n" +
-                "4) Beýlekisi IP-ni ýazyp \"GOŞUL\" basýar.",
+                "3) Hotspot açan \"OÝUN DÖRET\" basýar.\n" +
+                "4) Beýlekisi \"AWTO GOŞUL\" basýar, host özi tapylýar.",
             color = GRAY, fontSize = 14.sp
         )
         Spacer(Modifier.height(16.dp))
@@ -596,10 +713,9 @@ fun LobbyScreen(game: Game) {
         BigButton("OÝUN DÖRET", Modifier.fillMaxWidth()) { game.hostGame() }
         if (game.hosting) {
             Spacer(Modifier.height(8.dp))
-            if (game.hostIps.isEmpty()) {
-                Text("IP tapylmady. Hotspot-y açyp, \"IP-ni täzele\" bas.", color = Color(0xFFEF9A9A), fontSize = 14.sp)
-            } else {
-                Text("Seniň IP: " + game.hostIps.joinToString("   "), color = GOLD, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Dost \"AWTO GOŞUL\" bassyn.", color = Color.White, fontSize = 15.sp)
+            if (game.hostIps.isNotEmpty()) {
+                Text("(Awto işlemese IP: " + game.hostIps.joinToString("   ") + ")", color = GOLD, fontSize = 14.sp)
             }
             Spacer(Modifier.height(6.dp))
             BigButton("IP-ni täzele", Modifier.fillMaxWidth(), color = Color(0xFF455A64), textColor = Color.White) {
@@ -608,6 +724,13 @@ fun LobbyScreen(game: Game) {
         }
 
         Spacer(Modifier.height(20.dp))
+        BigButton("AWTO GOŞUL", Modifier.fillMaxWidth(), color = Color(0xFF43A047), textColor = Color.White) {
+            game.autoJoin()
+        }
+
+        Spacer(Modifier.height(20.dp))
+        Text("Awto tapmasa, IP-ni el bilen ýaz:", color = GRAY, fontSize = 13.sp)
+        Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = ip,
             onValueChange = { v -> ip = v.filter { c -> c.isDigit() || c == '.' } },
@@ -618,7 +741,7 @@ fun LobbyScreen(game: Game) {
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
-        BigButton("GOŞUL", Modifier.fillMaxWidth(), color = Color(0xFF43A047), textColor = Color.White) {
+        BigButton("IP BILEN GOŞUL", Modifier.fillMaxWidth(), color = Color(0xFF455A64), textColor = Color.White) {
             game.joinGame(ip)
         }
 
